@@ -1,21 +1,33 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const token = "synthetic-http-test-token-at-least-32-characters";
+const token = randomBytes(32).toString("base64url");
 let child: ChildProcess | undefined;
 let fixture: string | undefined;
+let stateDir = "";
+let browserProfileDir = "";
 let exited: Promise<void> | undefined;
 let port: number;
 
 beforeAll(async () => {
   const projectRoot = resolve(import.meta.dir, "..");
-  // Exercise Node's real HTTP parser and the actual bundled handler. Keep the
-  // fixture under the project so external playwright-core resolves normally.
-  fixture = await mkdtemp(join(projectRoot, ".http-test-"));
+  // Exercise Node's real HTTP parser and the bundled handler. Build outside
+  // the checkout and link node_modules so external playwright-core resolves
+  // when the source tree is read-only.
+  fixture = await mkdtemp(join(tmpdir(), "chictrip-http-request-target-"));
+  stateDir = join(fixture, "state");
+  browserProfileDir = join(fixture, "browser-profile");
+  await mkdir(stateDir, { mode: 0o700 });
+  await mkdir(browserProfileDir, { mode: 0o700 });
+  await writeFile(join(stateDir, ".fixture-marker"), "ok", { mode: 0o600 });
+  await writeFile(join(browserProfileDir, ".fixture-marker"), "ok", { mode: 0o600 });
+  await symlink(join(projectRoot, "node_modules"), join(fixture, "node_modules"));
   const bundle = join(fixture, "http.mjs");
   const builder = Bun.spawn([
     process.execPath, "build", join(projectRoot, "src/mcp/http.ts"),
@@ -26,12 +38,31 @@ beforeAll(async () => {
   ]);
   if (buildStatus !== 0) throw new Error(buildError);
   const script = `
+    import { readFileSync } from "node:fs";
+    import { join } from "node:path";
     import { createMcpHttpServer } from ${JSON.stringify(pathToFileURL(bundle).href)};
-    const server = createMcpHttpServer(${JSON.stringify(token)});
+    const bearer = process.env.CHICTRIP_MCP_BEARER_TOKEN;
+    const isolatedStateDir = process.env.CHICTRIP_STATE_DIR;
+    const isolatedBrowserProfileDir = process.env.CHICTRIP_BROWSER_PROFILE_DIR;
+    if (!bearer || !isolatedStateDir || !isolatedBrowserProfileDir) {
+      throw new Error("Fixture isolation environment is incomplete.");
+    }
+    for (const directory of [isolatedStateDir, isolatedBrowserProfileDir]) {
+      if (readFileSync(join(directory, ".fixture-marker"), "utf8") !== "ok") {
+        throw new Error("Fixture directory marker did not match.");
+      }
+    }
+    const server = createMcpHttpServer(bearer);
     server.listen(0, "127.0.0.1", () => console.log(server.address().port));
   `;
   child = spawn("node", ["--input-type=module", "--eval", script], {
     stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      CHICTRIP_MCP_BEARER_TOKEN: token,
+      CHICTRIP_STATE_DIR: stateDir,
+      CHICTRIP_BROWSER_PROFILE_DIR: browserProfileDir,
+    },
   });
   exited = new Promise<void>((resolve) => child!.once("close", () => resolve()));
   await new Promise<void>((resolve, reject) => {
@@ -87,6 +118,13 @@ function send(path: string, headers: Record<string, string> = {}) {
 }
 
 describe("MCP HTTP request-target parsing", () => {
+  test("keeps the bearer and fixture directories off the child command line", () => {
+    const commandLine = child?.spawnargs.join("\n") ?? "";
+    expect(commandLine.includes(token)).toBe(false);
+    expect(commandLine.includes(stateDir)).toBe(false);
+    expect(commandLine.includes(browserProfileDir)).toBe(false);
+  });
+
   for (const target of ["//[", "http://[", "//localhost:bad/mcp", "http://localhost:65536/mcp"]) {
     test(`rejects malformed target ${target} and keeps serving`, async () => {
       const response = await send(target);
@@ -108,5 +146,6 @@ describe("MCP HTTP request-target parsing", () => {
     expect((await send("/mcp", { authorization: `Bearer ${token}` })).status).toBe(405);
     expect((await send("/mcp", { origin: "https://example.invalid" })).status).toBe(403);
     expect((await send("//[", { host: "example.invalid" })).status).toBe(403);
+    expect((await send("/mcp")).status).toBe(401);
   });
 });
