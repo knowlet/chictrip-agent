@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ReadBuffer } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -656,6 +656,126 @@ describe("bounded stdio transport", () => {
       expect(calls).toEqual(["kept"]);
     } finally {
       await server.close();
+    }
+  });
+
+  test("counts raw tool arguments before schema parsing", async () => {
+    let calls = 0;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const server = new McpServer(
+      { name: "budget", version: "0.0.0" },
+      { maxToolInputElements: 2 },
+    );
+    server.registerTool(
+      "probe",
+      { description: "probe", inputSchema: { visible: z.number().optional() } },
+      async () => {
+        calls += 1;
+        return { content: [{ type: "text", text: "ran" }] };
+      },
+    );
+    const transport = new StdioServerTransport(input, output);
+    const stdout: string[] = [];
+    output.on("data", (chunk) => stdout.push(chunk.toString("utf8")));
+    await server.connect(transport);
+    const writeRaw = (json: string) => {
+      input.write(json.endsWith("\n") ? json : `${json}\n`);
+    };
+    const waitFor = (needle: string) => new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`missing ${needle}`)), 2_000);
+      const onData = () => {
+        if (stdout.join("").includes(needle)) {
+          clearTimeout(timeout);
+          output.off("data", onData);
+          resolve();
+        }
+      };
+      output.on("data", onData);
+      onData();
+    });
+    try {
+      writeRaw(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "test", version: "0" },
+        },
+      }));
+      await waitFor('"id":1');
+      writeRaw(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "probe", arguments: { a: 1, b: 2, c: 3 } },
+      }));
+      writeRaw(
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"probe","arguments":{"visible":1,"__proto__":{"a":1,"b":2,"c":3}}}}\n',
+      );
+      await waitFor('"id":2');
+      await waitFor('"id":3');
+      const body = stdout.join("");
+      expect(body).toContain("maximum of 2 elements");
+      expect(calls).toBe(0);
+      writeRaw(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "probe", arguments: { visible: 1 } },
+      }));
+      await waitFor('"id":4');
+      expect(calls).toBe(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("closes when stdout closes during a backpressured reply", async () => {
+    const input = new PassThrough();
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, _callback) {
+        // Leave the write unacknowledged so the stream never emits drain.
+      },
+    });
+    const transport = new StdioServerTransport(input, output, { maxBufferSize: 64 });
+    let closed = false;
+    let notifyClosed = () => {};
+    const closedPromise = new Promise<void>((resolve) => {
+      notifyClosed = resolve;
+    });
+    transport.onclose = () => {
+      closed = true;
+      notifyClosed();
+    };
+    transport.onmessage = () => transport.send({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { pad: "z".repeat(64) },
+    });
+    await transport.start();
+    const request = Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+    const oversized = Buffer.alloc(65, 32);
+    oversized[oversized.length - 1] = 10;
+    input.write(Buffer.concat([request, oversized]));
+    await Promise.resolve();
+    expect(closed).toBe(false);
+    output.destroy();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        closedPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("transport did not close")), 1_000);
+        }),
+      ]);
+      expect(closed).toBe(true);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      input.destroy();
     }
   });
 

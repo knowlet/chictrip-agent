@@ -21984,12 +21984,30 @@ class StdioServerTransport {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const json2 = serializeMessage(message);
-      if (this._stdout.write(json2)) {
-        resolve();
-      } else {
-        this._stdout.once("drain", resolve);
+      let settled = false;
+      const onDrain = () => finish(resolve);
+      const onClose = () => finish(() => reject(new Error("stdout closed")));
+      const onError = (error51) => finish(() => reject(error51));
+      const finish = (settle) => {
+        if (settled)
+          return;
+        settled = true;
+        this._stdout.off("drain", onDrain);
+        this._stdout.off("close", onClose);
+        this._stdout.off("error", onError);
+        settle();
+      };
+      this._stdout.on("close", onClose);
+      this._stdout.on("error", onError);
+      try {
+        if (this._stdout.write(json2))
+          finish(resolve);
+        else
+          this._stdout.once("drain", onDrain);
+      } catch (error51) {
+        finish(() => reject(error51));
       }
     });
   }
@@ -29791,6 +29809,49 @@ function parseWithCompat(schema, data) {
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/shared/protocol.js
 var DEFAULT_REQUEST_TIMEOUT_MSEC = 60000;
+function toolInputElementCount(value, max) {
+  let count = 0;
+  const stack = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node === null || typeof node !== "object")
+      continue;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        if (++count > max)
+          return count;
+        if (child !== null && typeof child === "object")
+          stack.push(child);
+      }
+    } else {
+      for (const key in node) {
+        if (!Object.prototype.hasOwnProperty.call(node, key))
+          continue;
+        if (++count > max)
+          return count;
+        const child = node[key];
+        if (child !== null && typeof child === "object")
+          stack.push(child);
+      }
+    }
+  }
+  return count;
+}
+function oversizedToolArgumentsResult(request, max) {
+  if (typeof max !== "number" || !Number.isFinite(max) || max < 1)
+    return;
+  const args = request?.params?.arguments;
+  if (toolInputElementCount(args, max) <= max)
+    return;
+  const name = typeof request?.params?.name === "string" ? request.params.name : "tools/call";
+  return {
+    content: [{
+      type: "text",
+      text: `MCP error ${ErrorCode.InvalidParams}: Invalid arguments for tool ${name}: arguments contain more than the maximum of ${max} elements`
+    }],
+    isError: true
+  };
+}
 
 class Protocol {
   constructor(_options) {
@@ -30518,6 +30579,11 @@ class Protocol {
     const method = getMethodLiteral(requestSchema);
     this.assertRequestHandlerCapability(method);
     this._requestHandlers.set(method, (request, extra) => {
+      if (method === "tools/call") {
+        const rejected = oversizedToolArgumentsResult(request, this._options?.maxToolInputElements);
+        if (rejected)
+          return rejected;
+      }
       const parsed = parseWithCompat(requestSchema, request);
       return Promise.resolve(handler(parsed, extra));
     });
@@ -31242,7 +31308,7 @@ class ExperimentalMcpServerTasks {
 }
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js
-function toolInputElementCount(value, max) {
+function toolInputElementCount2(value, max) {
   let count = 0;
   const stack = [value];
   while (stack.length > 0) {
@@ -31406,7 +31472,7 @@ class McpServer {
     };
   }
   async validateToolInput(tool, args, toolName) {
-    if (this._maxToolInputElements !== undefined && toolInputElementCount(args, this._maxToolInputElements) > this._maxToolInputElements) {
+    if (this._maxToolInputElements !== undefined && toolInputElementCount2(args, this._maxToolInputElements) > this._maxToolInputElements) {
       throw new McpError(ErrorCode.InvalidParams, `Invalid arguments for tool ${toolName}: arguments contain more than the maximum of ${this._maxToolInputElements} elements`);
     }
     if (!tool.inputSchema) {
@@ -32391,4 +32457,4 @@ process.once("SIGTERM", () => {
   shutdown();
 });
 
-//# debugId=34CB0A0267589B1264756E2164756E21
+//# debugId=744474C17B5F80E264756E2164756E21

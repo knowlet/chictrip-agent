@@ -10,7 +10,13 @@ index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-aba934b20d84e731 b/.bun-tag-aba934b20d84e731
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-ae77b6d69797b1bb b/.bun-tag-ae77b6d69797b1bb
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-ec67abcfbdd43270 b/.bun-tag-ec67abcfbdd43270
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-f51c66673d6f8493 b/.bun-tag-f51c66673d6f8493
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-f9906267995c0bcd b/.bun-tag-f9906267995c0bcd
@@ -94,7 +100,7 @@ index aabab78421a9b2e3981cf2ca138ea33494603a26..0ef8a88e3ee3c03353d9d56843cad2d5
      async close() {
          if (this._process) {
 diff --git a/dist/cjs/server/stdio.js b/dist/cjs/server/stdio.js
-index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..0e9c30b314f1095a029dabdf4b70681d2cf6e13f 100644
+index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..cd91fc002ea6e923386e0d9628e2b78e6592f963 100644
 --- a/dist/cjs/server/stdio.js
 +++ b/dist/cjs/server/stdio.js
 @@ -16,16 +16,30 @@ class StdioServerTransport {
@@ -189,11 +195,100 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..0e9c30b314f1095a029dabdf4b70681d
          // Remove our event listeners first
          this._stdin.off('data', this._ondata);
          this._stdin.off('error', this._onerror);
+@@ -73,13 +122,31 @@ class StdioServerTransport {
+         this.onclose?.();
+     }
+     send(message) {
+-        return new Promise(resolve => {
++        return new Promise((resolve, reject) => {
+             const json = (0, stdio_js_1.serializeMessage)(message);
+-            if (this._stdout.write(json)) {
+-                resolve();
++            let settled = false;
++            const onDrain = () => finish(resolve);
++            const onClose = () => finish(() => reject(new Error('stdout closed')));
++            const onError = (error) => finish(() => reject(error));
++            const finish = (settle) => {
++                if (settled)
++                    return;
++                settled = true;
++                this._stdout.off('drain', onDrain);
++                this._stdout.off('close', onClose);
++                this._stdout.off('error', onError);
++                settle();
++            };
++            this._stdout.on('close', onClose);
++            this._stdout.on('error', onError);
++            try {
++                if (this._stdout.write(json))
++                    finish(resolve);
++                else
++                    this._stdout.once('drain', onDrain);
+             }
+-            else {
+-                this._stdout.once('drain', resolve);
++            catch (error) {
++                finish(() => reject(error));
+             }
+         });
+     }
 diff --git a/dist/cjs/shared/protocol.js b/dist/cjs/shared/protocol.js
-index 2eaacb785f5d029c409be1383d11ac3612d61289..614c692945a3cf6743249b27c489c35e12dd91be 100644
+index 2eaacb785f5d029c409be1383d11ac3612d61289..2f4244b8ab97ac93df0d6ae86ed6bbbf06170e60 100644
 --- a/dist/cjs/shared/protocol.js
 +++ b/dist/cjs/shared/protocol.js
-@@ -28,6 +28,7 @@ class Protocol {
+@@ -10,6 +10,51 @@ const zod_json_schema_compat_js_1 = require("../server/zod-json-schema-compat.js
+  * The default request timeout, in miliseconds.
+  */
+ exports.DEFAULT_REQUEST_TIMEOUT_MSEC = 60000;
++// Counts array elements and object members, including own __proto__, stopping past max.
++function toolInputElementCount(value, max) {
++    let count = 0;
++    const stack = [value];
++    while (stack.length > 0) {
++        const node = stack.pop();
++        if (node === null || typeof node !== 'object')
++            continue;
++        if (Array.isArray(node)) {
++            for (const child of node) {
++                if (++count > max)
++                    return count;
++                if (child !== null && typeof child === 'object')
++                    stack.push(child);
++            }
++        }
++        else {
++            for (const key in node) {
++                if (!Object.prototype.hasOwnProperty.call(node, key))
++                    continue;
++                if (++count > max)
++                    return count;
++                const child = node[key];
++                if (child !== null && typeof child === 'object')
++                    stack.push(child);
++            }
++        }
++    }
++    return count;
++}
++function oversizedToolArgumentsResult(request, max) {
++    if (typeof max !== 'number' || !Number.isFinite(max) || max < 1)
++        return undefined;
++    const args = request?.params?.arguments;
++    if (toolInputElementCount(args, max) <= max)
++        return undefined;
++    const name = typeof request?.params?.name === 'string' ? request.params.name : 'tools/call';
++    return {
++        content: [{
++                type: 'text',
++                text: `MCP error ${types_js_1.ErrorCode.InvalidParams}: Invalid arguments for tool ${name}: arguments contain more than the maximum of ${max} elements`
++            }],
++        isError: true
++    };
++}
+ /**
+  * Implements MCP protocol framing on top of a pluggable transport, including
+  * features like request/response linking, notifications, and progress.
+@@ -28,6 +73,7 @@ class Protocol {
          // Maps task IDs to progress tokens to keep handlers alive after CreateTaskResult
          this._taskProgressTokens = new Map();
          this._requestResolvers = new Map();
@@ -201,7 +296,7 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..614c692945a3cf6743249b27c489c35e
          this.setNotificationHandler(types_js_1.CancelledNotificationSchema, notification => {
              this._oncancel(notification);
          });
-@@ -235,6 +236,11 @@ class Protocol {
+@@ -235,6 +281,11 @@ class Protocol {
              _onerror?.(error);
              this._onerror(error);
          };
@@ -213,7 +308,7 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..614c692945a3cf6743249b27c489c35e
          const _onmessage = this._transport?.onmessage;
          this._transport.onmessage = (message, extra) => {
              _onmessage?.(message, extra);
-@@ -242,7 +248,8 @@ class Protocol {
+@@ -242,7 +293,8 @@ class Protocol {
                  this._onresponse(message);
              }
              else if ((0, types_js_1.isJSONRPCRequest)(message)) {
@@ -223,7 +318,7 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..614c692945a3cf6743249b27c489c35e
              }
              else if ((0, types_js_1.isJSONRPCNotification)(message)) {
                  this._onnotification(message);
-@@ -253,6 +260,21 @@ class Protocol {
+@@ -253,6 +305,21 @@ class Protocol {
          };
          await this._transport.start();
      }
@@ -245,7 +340,7 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..614c692945a3cf6743249b27c489c35e
      _onclose() {
          const responseHandlers = this._responseHandlers;
          this._responseHandlers = new Map();
-@@ -384,7 +406,7 @@ class Protocol {
+@@ -384,7 +451,7 @@ class Protocol {
              closeStandaloneSSEStream: extra?.closeStandaloneSSEStream
          };
          // Starting with Promise.resolve() puts any synchronous errors into the monad as well.
@@ -254,7 +349,7 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..614c692945a3cf6743249b27c489c35e
              .then(() => {
              // A request cancelled while its related task was looked up does not start its handler; nothing is replied.
              if (relatedTaskLookup && abortController.signal.aborted) {
-@@ -648,6 +670,10 @@ class Protocol {
+@@ -648,6 +715,10 @@ class Protocol {
              const earlyReject = (error) => {
                  reject(error);
              };
@@ -265,6 +360,18 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..614c692945a3cf6743249b27c489c35e
              if (!this._transport) {
                  earlyReject(new Error('Not connected'));
                  return;
+@@ -919,6 +990,11 @@ class Protocol {
+         const method = (0, zod_json_schema_compat_js_1.getMethodLiteral)(requestSchema);
+         this.assertRequestHandlerCapability(method);
+         this._requestHandlers.set(method, (request, extra) => {
++            if (method === 'tools/call') {
++                const rejected = oversizedToolArgumentsResult(request, this._options?.maxToolInputElements);
++                if (rejected)
++                    return rejected;
++            }
+             const parsed = (0, zod_json_schema_compat_js_1.parseWithCompat)(requestSchema, request);
+             return Promise.resolve(handler(parsed, extra));
+         });
 diff --git a/dist/cjs/shared/stdio.js b/dist/cjs/shared/stdio.js
 index 94dad1ed8dc8f430966bf191b2a33003e6144d0d..f87810dfaabb75fd3ddbe513ead185ebb6468fc5 100644
 --- a/dist/cjs/shared/stdio.js
@@ -535,7 +642,7 @@ index 925ad2160eebfe8bc7390a889d850ba547c494fa..6c26fa33dea26aa5bcae0db2c6659ba7
      async close() {
          if (this._process) {
 diff --git a/dist/esm/server/stdio.js b/dist/esm/server/stdio.js
-index 76e877ede5f84d172e1ced16be24845112fc152c..6ea9becbf703c343b1b2975c13bda789417ed915 100644
+index 76e877ede5f84d172e1ced16be24845112fc152c..cc33636b17b2b3acd21776c1cb05efbcd85b15bf 100644
 --- a/dist/esm/server/stdio.js
 +++ b/dist/esm/server/stdio.js
 @@ -10,16 +10,30 @@ export class StdioServerTransport {
@@ -630,11 +737,100 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..6ea9becbf703c343b1b2975c13bda789
          // Remove our event listeners first
          this._stdin.off('data', this._ondata);
          this._stdin.off('error', this._onerror);
+@@ -67,13 +116,31 @@ export class StdioServerTransport {
+         this.onclose?.();
+     }
+     send(message) {
+-        return new Promise(resolve => {
++        return new Promise((resolve, reject) => {
+             const json = serializeMessage(message);
+-            if (this._stdout.write(json)) {
+-                resolve();
++            let settled = false;
++            const onDrain = () => finish(resolve);
++            const onClose = () => finish(() => reject(new Error('stdout closed')));
++            const onError = (error) => finish(() => reject(error));
++            const finish = (settle) => {
++                if (settled)
++                    return;
++                settled = true;
++                this._stdout.off('drain', onDrain);
++                this._stdout.off('close', onClose);
++                this._stdout.off('error', onError);
++                settle();
++            };
++            this._stdout.on('close', onClose);
++            this._stdout.on('error', onError);
++            try {
++                if (this._stdout.write(json))
++                    finish(resolve);
++                else
++                    this._stdout.once('drain', onDrain);
+             }
+-            else {
+-                this._stdout.once('drain', resolve);
++            catch (error) {
++                finish(() => reject(error));
+             }
+         });
+     }
 diff --git a/dist/esm/shared/protocol.js b/dist/esm/shared/protocol.js
-index 58100ad810fbca912148a5a3880242e7ccc59861..b56419538f33dd3a560e8b24a9c77160fd05ac70 100644
+index 58100ad810fbca912148a5a3880242e7ccc59861..d56e22d25e4004ce8bd8a032b1c22d3612f84c38 100644
 --- a/dist/esm/shared/protocol.js
 +++ b/dist/esm/shared/protocol.js
-@@ -24,6 +24,7 @@ export class Protocol {
+@@ -6,6 +6,51 @@ import { getMethodLiteral, parseWithCompat } from '../server/zod-json-schema-com
+  * The default request timeout, in miliseconds.
+  */
+ export const DEFAULT_REQUEST_TIMEOUT_MSEC = 60000;
++// Counts array elements and object members, including own __proto__, stopping past max.
++function toolInputElementCount(value, max) {
++    let count = 0;
++    const stack = [value];
++    while (stack.length > 0) {
++        const node = stack.pop();
++        if (node === null || typeof node !== 'object')
++            continue;
++        if (Array.isArray(node)) {
++            for (const child of node) {
++                if (++count > max)
++                    return count;
++                if (child !== null && typeof child === 'object')
++                    stack.push(child);
++            }
++        }
++        else {
++            for (const key in node) {
++                if (!Object.prototype.hasOwnProperty.call(node, key))
++                    continue;
++                if (++count > max)
++                    return count;
++                const child = node[key];
++                if (child !== null && typeof child === 'object')
++                    stack.push(child);
++            }
++        }
++    }
++    return count;
++}
++function oversizedToolArgumentsResult(request, max) {
++    if (typeof max !== 'number' || !Number.isFinite(max) || max < 1)
++        return undefined;
++    const args = request?.params?.arguments;
++    if (toolInputElementCount(args, max) <= max)
++        return undefined;
++    const name = typeof request?.params?.name === 'string' ? request.params.name : 'tools/call';
++    return {
++        content: [{
++                type: 'text',
++                text: `MCP error ${ErrorCode.InvalidParams}: Invalid arguments for tool ${name}: arguments contain more than the maximum of ${max} elements`
++            }],
++        isError: true
++    };
++}
+ /**
+  * Implements MCP protocol framing on top of a pluggable transport, including
+  * features like request/response linking, notifications, and progress.
+@@ -24,6 +69,7 @@ export class Protocol {
          // Maps task IDs to progress tokens to keep handlers alive after CreateTaskResult
          this._taskProgressTokens = new Map();
          this._requestResolvers = new Map();
@@ -642,7 +838,7 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..b56419538f33dd3a560e8b24a9c77160
          this.setNotificationHandler(CancelledNotificationSchema, notification => {
              this._oncancel(notification);
          });
-@@ -231,6 +232,11 @@ export class Protocol {
+@@ -231,6 +277,11 @@ export class Protocol {
              _onerror?.(error);
              this._onerror(error);
          };
@@ -654,7 +850,7 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..b56419538f33dd3a560e8b24a9c77160
          const _onmessage = this._transport?.onmessage;
          this._transport.onmessage = (message, extra) => {
              _onmessage?.(message, extra);
-@@ -238,7 +244,8 @@ export class Protocol {
+@@ -238,7 +289,8 @@ export class Protocol {
                  this._onresponse(message);
              }
              else if (isJSONRPCRequest(message)) {
@@ -664,7 +860,7 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..b56419538f33dd3a560e8b24a9c77160
              }
              else if (isJSONRPCNotification(message)) {
                  this._onnotification(message);
-@@ -249,6 +256,21 @@ export class Protocol {
+@@ -249,6 +301,21 @@ export class Protocol {
          };
          await this._transport.start();
      }
@@ -686,7 +882,7 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..b56419538f33dd3a560e8b24a9c77160
      _onclose() {
          const responseHandlers = this._responseHandlers;
          this._responseHandlers = new Map();
-@@ -380,7 +402,7 @@ export class Protocol {
+@@ -380,7 +447,7 @@ export class Protocol {
              closeStandaloneSSEStream: extra?.closeStandaloneSSEStream
          };
          // Starting with Promise.resolve() puts any synchronous errors into the monad as well.
@@ -695,7 +891,7 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..b56419538f33dd3a560e8b24a9c77160
              .then(() => {
              // A request cancelled while its related task was looked up does not start its handler; nothing is replied.
              if (relatedTaskLookup && abortController.signal.aborted) {
-@@ -644,6 +666,10 @@ export class Protocol {
+@@ -644,6 +711,10 @@ export class Protocol {
              const earlyReject = (error) => {
                  reject(error);
              };
@@ -706,6 +902,18 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..b56419538f33dd3a560e8b24a9c77160
              if (!this._transport) {
                  earlyReject(new Error('Not connected'));
                  return;
+@@ -915,6 +986,11 @@ export class Protocol {
+         const method = getMethodLiteral(requestSchema);
+         this.assertRequestHandlerCapability(method);
+         this._requestHandlers.set(method, (request, extra) => {
++            if (method === 'tools/call') {
++                const rejected = oversizedToolArgumentsResult(request, this._options?.maxToolInputElements);
++                if (rejected)
++                    return rejected;
++            }
+             const parsed = parseWithCompat(requestSchema, request);
+             return Promise.resolve(handler(parsed, extra));
+         });
 diff --git a/dist/esm/shared/stdio.js b/dist/esm/shared/stdio.js
 index cf20e652c2f8fb6444559e8dae7dc259b310acd6..3bc5857c6d3b2be1f9e651a3f544bac348da730f 100644
 --- a/dist/esm/shared/stdio.js
