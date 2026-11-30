@@ -890,6 +890,118 @@ describe("bounded stdio transport", () => {
     input.destroy();
   });
 
+  test("closes when a backpressured reply is not flushed after overflow", async () => {
+    const input = new PassThrough();
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, _callback) {
+        // The peer keeps stdout open and never reads.
+      },
+    });
+    const transport = new StdioServerTransport(input, output, {
+      maxBufferSize: 64,
+      overflowCloseGraceMs: 0,
+    });
+    let closed = false;
+    let notifyClosed = () => {};
+    const closedPromise = new Promise<void>((resolve) => {
+      notifyClosed = resolve;
+    });
+    transport.onclose = () => {
+      closed = true;
+      notifyClosed();
+    };
+    let reply: Promise<void> | undefined;
+    transport.onmessage = () => {
+      reply = transport.send({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+      return reply;
+    };
+    await transport.start();
+    const request = Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+    const oversized = Buffer.alloc(65, 32);
+    oversized[oversized.length - 1] = 10;
+    input.write(Buffer.concat([request, oversized]));
+    expect(closed).toBe(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        closedPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("transport did not close")), 1_000);
+        }),
+      ]);
+      expect(closed).toBe(true);
+      let rejection: unknown;
+      try {
+        await reply;
+      } catch (error) {
+        rejection = error;
+      }
+      expect(rejection).toBeInstanceOf(Error);
+      expect(rejection instanceof Error ? rejection.message : "").toContain("timed out");
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      input.destroy();
+    }
+  });
+
+  test("tracks an unknown-method reply until its write callback", async () => {
+    const input = new PassThrough();
+    let written = "";
+    let finishWrite: ((error?: Error | null) => void) | undefined;
+    const output = new Writable({
+      highWaterMark: 1024,
+      write(chunk, _encoding, callback) {
+        written += chunk.toString();
+        finishWrite = callback;
+      },
+    });
+    const transport = new StdioServerTransport(input, output, {
+      maxBufferSize: 64,
+      overflowCloseGraceMs: 60_000,
+    });
+    const server = new McpServer({ name: "unknown", version: "0.0.0" });
+    let closed = false;
+    let notifyClosed = () => {};
+    const closedPromise = new Promise<void>((resolve) => {
+      notifyClosed = resolve;
+    });
+    transport.onclose = () => {
+      closed = true;
+      notifyClosed();
+    };
+    transport.onerror = () => {};
+    await server.connect(transport);
+    const request = Buffer.from('{"jsonrpc":"2.0","id":7,"method":"no/such"}\n');
+    const oversized = Buffer.alloc(65, 32);
+    oversized[oversized.length - 1] = 10;
+    try {
+      input.write(Buffer.concat([request, oversized]));
+      expect(written).toContain("Method not found");
+      expect(closed).toBe(false);
+      expect(output.listenerCount("error")).toBeGreaterThan(0);
+      if (finishWrite === undefined) throw new Error("stdout write was not called");
+      finishWrite();
+      expect(output.listenerCount("error")).toBeGreaterThan(0);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          closedPromise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("transport did not close")), 1_000);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      expect(closed).toBe(true);
+      expect(output.listenerCount("error")).toBe(0);
+    } finally {
+      input.destroy();
+      await server.close();
+    }
+  });
+
   test("continues parsing consecutive small messages", async () => {
     const h = await harness();
     try {

@@ -16,6 +16,9 @@ index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-c886660ccaea2936 b/.bun-tag-c886660ccaea2936
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-e94b977435464e7e b/.bun-tag-e94b977435464e7e
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-ec67abcfbdd43270 b/.bun-tag-ec67abcfbdd43270
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
@@ -102,11 +105,38 @@ index aabab78421a9b2e3981cf2ca138ea33494603a26..0ef8a88e3ee3c03353d9d56843cad2d5
      }
      async close() {
          if (this._process) {
+diff --git a/dist/cjs/server/stdio.d.ts b/dist/cjs/server/stdio.d.ts
+index c59fdd0fc044f8ff6d0ce7eb2d26210e6425927e..c70f2dd739c2879279009f4f3fba1a74a09ef906 100644
+--- a/dist/cjs/server/stdio.d.ts
++++ b/dist/cjs/server/stdio.d.ts
+@@ -19,6 +19,13 @@ export declare class StdioServerTransport implements Transport {
+          * Defaults to 10 MB.
+          */
+         maxBufferSize?: number;
++        /**
++         * How long, in milliseconds, overflow shutdown waits for accepted
++         * replies to finish writing. When the peer keeps stdout open but
++         * stops reading, outstanding sends are rejected and the transport
++         * closes. Defaults to 10 seconds. Zero expires on the next timer turn.
++         */
++        overflowCloseGraceMs?: number;
+     });
+     onclose?: () => void;
+     onerror?: (error: Error) => void;
 diff --git a/dist/cjs/server/stdio.js b/dist/cjs/server/stdio.js
-index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b0b057464 100644
+index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..d8e131256b46078188f5cd125f200ea3b6f88e8a 100644
 --- a/dist/cjs/server/stdio.js
 +++ b/dist/cjs/server/stdio.js
-@@ -16,16 +16,39 @@ class StdioServerTransport {
+@@ -6,6 +6,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.StdioServerTransport = void 0;
+ const node_process_1 = __importDefault(require("node:process"));
+ const stdio_js_1 = require("../shared/stdio.js");
++// A peer that stops reading must not keep overflow shutdown pending forever.
++const DEFAULT_OVERFLOW_CLOSE_GRACE_MS = 10000;
+ /**
+  * Server transport for stdio: this communicates with an MCP client by reading from the current process' stdin and writing to stdout.
+  *
+@@ -16,16 +18,43 @@ class StdioServerTransport {
          this._stdin = _stdin;
          this._stdout = _stdout;
          this._started = false;
@@ -122,6 +152,10 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b
 +        this._onStdoutClose = () => {
 +            this._failPendingSends(new Error('stdout closed'));
 +        };
++        const grace = options?.overflowCloseGraceMs;
++        this._overflowCloseGraceMs = typeof grace === 'number' && Number.isFinite(grace) && grace >= 0
++            ? grace
++            : DEFAULT_OVERFLOW_CLOSE_GRACE_MS;
          // Arrow functions to bind `this` properly, while maintaining function identity.
          this._ondata = (chunk) => {
 +            let overflow;
@@ -149,7 +183,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -42,25 +65,71 @@ class StdioServerTransport {
+@@ -42,25 +71,93 @@ class StdioServerTransport {
          this._started = true;
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
@@ -174,8 +208,26 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b
 +        for (const fail of pending)
 +            fail(error);
 +    }
++    _clearOverflowGrace() {
++        if (this._overflowGrace === undefined)
++            return;
++        clearTimeout(this._overflowGrace);
++        this._overflowGrace = undefined;
++    }
++    _armOverflowGrace() {
++        if (this._overflowGrace !== undefined)
++            return;
++        this._overflowGrace = setTimeout(() => {
++            this._overflowGrace = undefined;
++            if (this._closed)
++                return;
++            this._failPendingSends(new Error('stdout write timed out'));
++            this.close().catch(() => { });
++        }, this._overflowCloseGraceMs);
++    }
 +    _closeAfterAccepted() {
 +        const finish = () => {
++            this._clearOverflowGrace();
 +            this.close().catch(() => { });
 +        };
 +        const pending = [...this._accepted];
@@ -183,7 +235,10 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b
 +            finish();
 +            return;
 +        }
++        this._armOverflowGrace();
 +        Promise.allSettled(pending).then(() => {
++            if (this._closed)
++                return;
 +            if (this._accepted.size === 0)
 +                finish();
 +            else
@@ -213,6 +268,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b
 +        if (this._closed)
 +            return;
 +        this._closed = true;
++        this._clearOverflowGrace();
          // Remove our event listeners first
          this._stdin.off('data', this._ondata);
          this._stdin.off('error', this._onerror);
@@ -222,7 +278,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b
          // Check if we were the only data listener
          const remainingDataListeners = this._stdin.listenerCount('data');
          if (remainingDataListeners === 0) {
-@@ -73,13 +142,33 @@ class StdioServerTransport {
+@@ -73,13 +170,33 @@ class StdioServerTransport {
          this.onclose?.();
      }
      send(message) {
@@ -262,7 +318,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b
          });
      }
 diff --git a/dist/cjs/shared/protocol.js b/dist/cjs/shared/protocol.js
-index 2eaacb785f5d029c409be1383d11ac3612d61289..2f4244b8ab97ac93df0d6ae86ed6bbbf06170e60 100644
+index 2eaacb785f5d029c409be1383d11ac3612d61289..668aef8b1f33f4d65db15a6259990b3442343578 100644
 --- a/dist/cjs/shared/protocol.js
 +++ b/dist/cjs/shared/protocol.js
 @@ -10,6 +10,51 @@ const zod_json_schema_compat_js_1 = require("../server/zod-json-schema-compat.js
@@ -369,7 +425,38 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..2f4244b8ab97ac93df0d6ae86ed6bbbf
      _onclose() {
          const responseHandlers = this._responseHandlers;
          this._responseHandlers = new Map();
-@@ -384,7 +451,7 @@ class Protocol {
+@@ -318,26 +385,25 @@ class Protocol {
+                     message: 'Method not found'
+                 }
+             };
+-            // Queue or send the error response based on whether this is a task-related request
++            // Returned so overflow shutdown tracks the write through its callback.
+             if (relatedTaskId && relatedTaskLookup) {
+                 const queuedError = { type: 'error', message: errorResponse, timestamp: Date.now() };
+-                relatedTaskLookup
++                return relatedTaskLookup
+                     .then(() => this._enqueueTaskMessage(relatedTaskId, queuedError, sessionId), () => capturedTransport?.send(errorResponse))
+                     .catch(error => this._onerror(new Error(`Failed to send an error response: ${error}`)));
+             }
+             else if (relatedTaskId && this._taskMessageQueue) {
+-                this._enqueueTaskMessage(relatedTaskId, {
++                return this._enqueueTaskMessage(relatedTaskId, {
+                     type: 'error',
+                     message: errorResponse,
+                     timestamp: Date.now()
+                 }, capturedTransport?.sessionId).catch(error => this._onerror(new Error(`Failed to enqueue error response: ${error}`)));
+             }
+             else {
+-                capturedTransport
++                return capturedTransport
+                     ?.send(errorResponse)
+                     .catch(error => this._onerror(new Error(`Failed to send an error response: ${error}`)));
+             }
+-            return;
+         }
+         const abortController = new AbortController();
+         this._requestHandlerAbortControllers.set(request.id, abortController);
+@@ -384,7 +450,7 @@ class Protocol {
              closeStandaloneSSEStream: extra?.closeStandaloneSSEStream
          };
          // Starting with Promise.resolve() puts any synchronous errors into the monad as well.
@@ -378,7 +465,7 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..2f4244b8ab97ac93df0d6ae86ed6bbbf
              .then(() => {
              // A request cancelled while its related task was looked up does not start its handler; nothing is replied.
              if (relatedTaskLookup && abortController.signal.aborted) {
-@@ -648,6 +715,10 @@ class Protocol {
+@@ -648,6 +714,10 @@ class Protocol {
              const earlyReject = (error) => {
                  reject(error);
              };
@@ -389,7 +476,7 @@ index 2eaacb785f5d029c409be1383d11ac3612d61289..2f4244b8ab97ac93df0d6ae86ed6bbbf
              if (!this._transport) {
                  earlyReject(new Error('Not connected'));
                  return;
-@@ -919,6 +990,11 @@ class Protocol {
+@@ -919,6 +989,11 @@ class Protocol {
          const method = (0, zod_json_schema_compat_js_1.getMethodLiteral)(requestSchema);
          this.assertRequestHandlerCapability(method);
          this._requestHandlers.set(method, (request, extra) => {
@@ -670,11 +757,37 @@ index 925ad2160eebfe8bc7390a889d850ba547c494fa..6c26fa33dea26aa5bcae0db2c6659ba7
      }
      async close() {
          if (this._process) {
+diff --git a/dist/esm/server/stdio.d.ts b/dist/esm/server/stdio.d.ts
+index c59fdd0fc044f8ff6d0ce7eb2d26210e6425927e..c70f2dd739c2879279009f4f3fba1a74a09ef906 100644
+--- a/dist/esm/server/stdio.d.ts
++++ b/dist/esm/server/stdio.d.ts
+@@ -19,6 +19,13 @@ export declare class StdioServerTransport implements Transport {
+          * Defaults to 10 MB.
+          */
+         maxBufferSize?: number;
++        /**
++         * How long, in milliseconds, overflow shutdown waits for accepted
++         * replies to finish writing. When the peer keeps stdout open but
++         * stops reading, outstanding sends are rejected and the transport
++         * closes. Defaults to 10 seconds. Zero expires on the next timer turn.
++         */
++        overflowCloseGraceMs?: number;
+     });
+     onclose?: () => void;
+     onerror?: (error: Error) => void;
 diff --git a/dist/esm/server/stdio.js b/dist/esm/server/stdio.js
-index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e845716722fc8a64 100644
+index 76e877ede5f84d172e1ced16be24845112fc152c..54a3a41d880561a8e0032f107d3651355afee500 100644
 --- a/dist/esm/server/stdio.js
 +++ b/dist/esm/server/stdio.js
-@@ -10,16 +10,39 @@ export class StdioServerTransport {
+@@ -1,5 +1,7 @@
+ import process from 'node:process';
+ import { ReadBuffer, serializeMessage } from '../shared/stdio.js';
++// A peer that stops reading must not keep overflow shutdown pending forever.
++const DEFAULT_OVERFLOW_CLOSE_GRACE_MS = 10000;
+ /**
+  * Server transport for stdio: this communicates with an MCP client by reading from the current process' stdin and writing to stdout.
+  *
+@@ -10,16 +12,43 @@ export class StdioServerTransport {
          this._stdin = _stdin;
          this._stdout = _stdout;
          this._started = false;
@@ -690,6 +803,10 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e8457167
 +        this._onStdoutClose = () => {
 +            this._failPendingSends(new Error('stdout closed'));
 +        };
++        const grace = options?.overflowCloseGraceMs;
++        this._overflowCloseGraceMs = typeof grace === 'number' && Number.isFinite(grace) && grace >= 0
++            ? grace
++            : DEFAULT_OVERFLOW_CLOSE_GRACE_MS;
          // Arrow functions to bind `this` properly, while maintaining function identity.
          this._ondata = (chunk) => {
 +            let overflow;
@@ -717,7 +834,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e8457167
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -36,25 +59,71 @@ export class StdioServerTransport {
+@@ -36,25 +65,93 @@ export class StdioServerTransport {
          this._started = true;
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
@@ -742,8 +859,26 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e8457167
 +        for (const fail of pending)
 +            fail(error);
 +    }
++    _clearOverflowGrace() {
++        if (this._overflowGrace === undefined)
++            return;
++        clearTimeout(this._overflowGrace);
++        this._overflowGrace = undefined;
++    }
++    _armOverflowGrace() {
++        if (this._overflowGrace !== undefined)
++            return;
++        this._overflowGrace = setTimeout(() => {
++            this._overflowGrace = undefined;
++            if (this._closed)
++                return;
++            this._failPendingSends(new Error('stdout write timed out'));
++            this.close().catch(() => { });
++        }, this._overflowCloseGraceMs);
++    }
 +    _closeAfterAccepted() {
 +        const finish = () => {
++            this._clearOverflowGrace();
 +            this.close().catch(() => { });
 +        };
 +        const pending = [...this._accepted];
@@ -751,7 +886,10 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e8457167
 +            finish();
 +            return;
 +        }
++        this._armOverflowGrace();
 +        Promise.allSettled(pending).then(() => {
++            if (this._closed)
++                return;
 +            if (this._accepted.size === 0)
 +                finish();
 +            else
@@ -781,6 +919,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e8457167
 +        if (this._closed)
 +            return;
 +        this._closed = true;
++        this._clearOverflowGrace();
          // Remove our event listeners first
          this._stdin.off('data', this._ondata);
          this._stdin.off('error', this._onerror);
@@ -790,7 +929,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e8457167
          // Check if we were the only data listener
          const remainingDataListeners = this._stdin.listenerCount('data');
          if (remainingDataListeners === 0) {
-@@ -67,13 +136,33 @@ export class StdioServerTransport {
+@@ -67,13 +164,33 @@ export class StdioServerTransport {
          this.onclose?.();
      }
      send(message) {
@@ -830,7 +969,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e8457167
          });
      }
 diff --git a/dist/esm/shared/protocol.js b/dist/esm/shared/protocol.js
-index 58100ad810fbca912148a5a3880242e7ccc59861..d56e22d25e4004ce8bd8a032b1c22d3612f84c38 100644
+index 58100ad810fbca912148a5a3880242e7ccc59861..ab14afd361a45191809fbe3be74613bec75a1cab 100644
 --- a/dist/esm/shared/protocol.js
 +++ b/dist/esm/shared/protocol.js
 @@ -6,6 +6,51 @@ import { getMethodLiteral, parseWithCompat } from '../server/zod-json-schema-com
@@ -937,7 +1076,38 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..d56e22d25e4004ce8bd8a032b1c22d36
      _onclose() {
          const responseHandlers = this._responseHandlers;
          this._responseHandlers = new Map();
-@@ -380,7 +447,7 @@ export class Protocol {
+@@ -314,26 +381,25 @@ export class Protocol {
+                     message: 'Method not found'
+                 }
+             };
+-            // Queue or send the error response based on whether this is a task-related request
++            // Returned so overflow shutdown tracks the write through its callback.
+             if (relatedTaskId && relatedTaskLookup) {
+                 const queuedError = { type: 'error', message: errorResponse, timestamp: Date.now() };
+-                relatedTaskLookup
++                return relatedTaskLookup
+                     .then(() => this._enqueueTaskMessage(relatedTaskId, queuedError, sessionId), () => capturedTransport?.send(errorResponse))
+                     .catch(error => this._onerror(new Error(`Failed to send an error response: ${error}`)));
+             }
+             else if (relatedTaskId && this._taskMessageQueue) {
+-                this._enqueueTaskMessage(relatedTaskId, {
++                return this._enqueueTaskMessage(relatedTaskId, {
+                     type: 'error',
+                     message: errorResponse,
+                     timestamp: Date.now()
+                 }, capturedTransport?.sessionId).catch(error => this._onerror(new Error(`Failed to enqueue error response: ${error}`)));
+             }
+             else {
+-                capturedTransport
++                return capturedTransport
+                     ?.send(errorResponse)
+                     .catch(error => this._onerror(new Error(`Failed to send an error response: ${error}`)));
+             }
+-            return;
+         }
+         const abortController = new AbortController();
+         this._requestHandlerAbortControllers.set(request.id, abortController);
+@@ -380,7 +446,7 @@ export class Protocol {
              closeStandaloneSSEStream: extra?.closeStandaloneSSEStream
          };
          // Starting with Promise.resolve() puts any synchronous errors into the monad as well.
@@ -946,7 +1116,7 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..d56e22d25e4004ce8bd8a032b1c22d36
              .then(() => {
              // A request cancelled while its related task was looked up does not start its handler; nothing is replied.
              if (relatedTaskLookup && abortController.signal.aborted) {
-@@ -644,6 +711,10 @@ export class Protocol {
+@@ -644,6 +710,10 @@ export class Protocol {
              const earlyReject = (error) => {
                  reject(error);
              };
@@ -957,7 +1127,7 @@ index 58100ad810fbca912148a5a3880242e7ccc59861..d56e22d25e4004ce8bd8a032b1c22d36
              if (!this._transport) {
                  earlyReject(new Error('Not connected'));
                  return;
-@@ -915,6 +986,11 @@ export class Protocol {
+@@ -915,6 +985,11 @@ export class Protocol {
          const method = getMethodLiteral(requestSchema);
          this.assertRequestHandlerCapability(method);
          this._requestHandlers.set(method, (request, extra) => {

@@ -21887,6 +21887,8 @@ function serializeMessage(message) {
 }
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
+var DEFAULT_OVERFLOW_CLOSE_GRACE_MS = 1e4;
+
 class StdioServerTransport {
   constructor(_stdin = process3.stdin, _stdout = process3.stdout, options) {
     this._stdin = _stdin;
@@ -21902,6 +21904,8 @@ class StdioServerTransport {
     this._onStdoutClose = () => {
       this._failPendingSends(new Error("stdout closed"));
     };
+    const grace = options?.overflowCloseGraceMs;
+    this._overflowCloseGraceMs = typeof grace === "number" && Number.isFinite(grace) && grace >= 0 ? grace : DEFAULT_OVERFLOW_CLOSE_GRACE_MS;
     this._ondata = (chunk) => {
       let overflow;
       try {
@@ -21952,8 +21956,26 @@ class StdioServerTransport {
     for (const fail of pending)
       fail(error51);
   }
+  _clearOverflowGrace() {
+    if (this._overflowGrace === undefined)
+      return;
+    clearTimeout(this._overflowGrace);
+    this._overflowGrace = undefined;
+  }
+  _armOverflowGrace() {
+    if (this._overflowGrace !== undefined)
+      return;
+    this._overflowGrace = setTimeout(() => {
+      this._overflowGrace = undefined;
+      if (this._closed)
+        return;
+      this._failPendingSends(new Error("stdout write timed out"));
+      this.close().catch(() => {});
+    }, this._overflowCloseGraceMs);
+  }
   _closeAfterAccepted() {
     const finish = () => {
+      this._clearOverflowGrace();
       this.close().catch(() => {});
     };
     const pending = [...this._accepted];
@@ -21961,7 +21983,10 @@ class StdioServerTransport {
       finish();
       return;
     }
+    this._armOverflowGrace();
     Promise.allSettled(pending).then(() => {
+      if (this._closed)
+        return;
       if (this._accepted.size === 0)
         finish();
       else
@@ -21989,6 +22014,7 @@ class StdioServerTransport {
     if (this._closed)
       return;
     this._closed = true;
+    this._clearOverflowGrace();
     this._stdin.off("data", this._ondata);
     this._stdin.off("error", this._onerror);
     this._stdout.off("error", this._onStdoutError);
@@ -27662,17 +27688,16 @@ class Protocol {
       };
       if (relatedTaskId && relatedTaskLookup) {
         const queuedError = { type: "error", message: errorResponse, timestamp: Date.now() };
-        relatedTaskLookup.then(() => this._enqueueTaskMessage(relatedTaskId, queuedError, sessionId), () => capturedTransport?.send(errorResponse)).catch((error51) => this._onerror(new Error(`Failed to send an error response: ${error51}`)));
+        return relatedTaskLookup.then(() => this._enqueueTaskMessage(relatedTaskId, queuedError, sessionId), () => capturedTransport?.send(errorResponse)).catch((error51) => this._onerror(new Error(`Failed to send an error response: ${error51}`)));
       } else if (relatedTaskId && this._taskMessageQueue) {
-        this._enqueueTaskMessage(relatedTaskId, {
+        return this._enqueueTaskMessage(relatedTaskId, {
           type: "error",
           message: errorResponse,
           timestamp: Date.now()
         }, capturedTransport?.sessionId).catch((error51) => this._onerror(new Error(`Failed to enqueue error response: ${error51}`)));
       } else {
-        capturedTransport?.send(errorResponse).catch((error51) => this._onerror(new Error(`Failed to send an error response: ${error51}`)));
+        return capturedTransport?.send(errorResponse).catch((error51) => this._onerror(new Error(`Failed to send an error response: ${error51}`)));
       }
-      return;
     }
     const abortController = new AbortController;
     this._requestHandlerAbortControllers.set(request.id, abortController);
@@ -32475,4 +32500,4 @@ process.once("SIGTERM", () => {
   shutdown();
 });
 
-//# debugId=2712F7B90E7D43D764756E2164756E21
+//# debugId=D0914EB208FFA1CE64756E2164756E21
