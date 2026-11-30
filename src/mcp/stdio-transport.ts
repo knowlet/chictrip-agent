@@ -10,7 +10,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 // confirmation there cannot authorize a write. Calls that do not need a client
 // response still finish and reply before the transport closes. A peer that
 // keeps stdout open but stops reading does not hold that close past the
-// overflow grace period.
+// overflow grace period. Forced shutdown cancels a blocked stdout write and,
+// for the standalone process, exits so that write cannot keep the server alive.
 // This stays above the SDK's 10 MiB default so large multilingual itineraries
 // fit, and it is a byte budget, not a process memory ceiling.
 export const STDIO_MAX_BUFFER_BYTES = 64 * 1024 * 1024;

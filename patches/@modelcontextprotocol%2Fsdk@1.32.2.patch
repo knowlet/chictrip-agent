@@ -1,10 +1,16 @@
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-1d969b9db2ad360d b/.bun-tag-1d969b9db2ad360d
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-2ddd7275deceb74d b/.bun-tag-2ddd7275deceb74d
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-4416cac1e31f1574 b/.bun-tag-4416cac1e31f1574
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-52bce23fedee22f8 b/.bun-tag-52bce23fedee22f8
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-660fcf1b49678e21 b/.bun-tag-660fcf1b49678e21
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-aba934b20d84e731 b/.bun-tag-aba934b20d84e731
@@ -124,7 +130,7 @@ index c59fdd0fc044f8ff6d0ce7eb2d26210e6425927e..c70f2dd739c2879279009f4f3fba1a74
      onclose?: () => void;
      onerror?: (error: Error) => void;
 diff --git a/dist/cjs/server/stdio.js b/dist/cjs/server/stdio.js
-index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..d8e131256b46078188f5cd125f200ea3b6f88e8a 100644
+index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..38617f0d11b655fc5d123e1ec7dc42aed073b887 100644
 --- a/dist/cjs/server/stdio.js
 +++ b/dist/cjs/server/stdio.js
 @@ -6,6 +6,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
@@ -167,7 +173,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..d8e131256b46078188f5cd125f200ea3
 -                this.onerror?.(error);
 -                this.close().catch(() => { });
 +                overflow = error;
-+            }
+             }
 +            // Stop further reads. Keep the stdin error listener until close().
 +            if (overflow)
 +                this._stopReading();
@@ -175,7 +181,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..d8e131256b46078188f5cd125f200ea3
 +                this.onerror?.(overflow);
 +                // Cancel open forms before any later message in this chunk is dispatched.
 +                this.oninputstopped?.();
-             }
++            }
 +            for (const task of this.processReadBuffer())
 +                this._track(task);
 +            if (overflow)
@@ -183,7 +189,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..d8e131256b46078188f5cd125f200ea3
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -42,25 +71,93 @@ class StdioServerTransport {
+@@ -42,25 +71,116 @@ class StdioServerTransport {
          this._started = true;
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
@@ -221,9 +227,32 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..d8e131256b46078188f5cd125f200ea3
 +            this._overflowGrace = undefined;
 +            if (this._closed)
 +                return;
-+            this._failPendingSends(new Error('stdout write timed out'));
-+            this.close().catch(() => { });
++            this._shutdownBlockedStdout();
 +        }, this._overflowCloseGraceMs);
++    }
++    _shutdownBlockedStdout() {
++        const stdout = this._stdout;
++        // close() drops the transport listener. Keep one until the cancelled write reports.
++        const onLateError = (error) => {
++            stdout.off('error', onLateError);
++            this.onerror?.(error);
++        };
++        stdout.on('error', onLateError);
++        const handle = stdout._handle;
++        if (handle && typeof handle.close === 'function' && handle.closing !== true) {
++            try {
++                handle.close();
++            }
++            catch (error) {
++                this.onerror?.(error instanceof Error ? error : new Error(String(error)));
++            }
++        }
++        this._failPendingSends(new Error('stdout write timed out'));
++        this.close().catch(() => { });
++        // A blocked write on the process pipe keeps a standalone server alive, and a
++        // later reader close would otherwise surface as an unhandled EPIPE.
++        if (this._stdin === node_process_1.default.stdin && stdout === node_process_1.default.stdout)
++            node_process_1.default.exit(0);
 +    }
 +    _closeAfterAccepted() {
 +        const finish = () => {
@@ -278,7 +307,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..d8e131256b46078188f5cd125f200ea3
          // Check if we were the only data listener
          const remainingDataListeners = this._stdin.listenerCount('data');
          if (remainingDataListeners === 0) {
-@@ -73,13 +170,33 @@ class StdioServerTransport {
+@@ -73,13 +193,33 @@ class StdioServerTransport {
          this.onclose?.();
      }
      send(message) {
@@ -776,7 +805,7 @@ index c59fdd0fc044f8ff6d0ce7eb2d26210e6425927e..c70f2dd739c2879279009f4f3fba1a74
      onclose?: () => void;
      onerror?: (error: Error) => void;
 diff --git a/dist/esm/server/stdio.js b/dist/esm/server/stdio.js
-index 76e877ede5f84d172e1ced16be24845112fc152c..54a3a41d880561a8e0032f107d3651355afee500 100644
+index 76e877ede5f84d172e1ced16be24845112fc152c..659fe5f572374f318e3b241993c52b55337af4fb 100644
 --- a/dist/esm/server/stdio.js
 +++ b/dist/esm/server/stdio.js
 @@ -1,5 +1,7 @@
@@ -818,7 +847,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..54a3a41d880561a8e0032f107d365135
 -                this.onerror?.(error);
 -                this.close().catch(() => { });
 +                overflow = error;
-+            }
+             }
 +            // Stop further reads. Keep the stdin error listener until close().
 +            if (overflow)
 +                this._stopReading();
@@ -826,7 +855,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..54a3a41d880561a8e0032f107d365135
 +                this.onerror?.(overflow);
 +                // Cancel open forms before any later message in this chunk is dispatched.
 +                this.oninputstopped?.();
-             }
++            }
 +            for (const task of this.processReadBuffer())
 +                this._track(task);
 +            if (overflow)
@@ -834,7 +863,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..54a3a41d880561a8e0032f107d365135
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -36,25 +65,93 @@ export class StdioServerTransport {
+@@ -36,25 +65,116 @@ export class StdioServerTransport {
          this._started = true;
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
@@ -872,9 +901,32 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..54a3a41d880561a8e0032f107d365135
 +            this._overflowGrace = undefined;
 +            if (this._closed)
 +                return;
-+            this._failPendingSends(new Error('stdout write timed out'));
-+            this.close().catch(() => { });
++            this._shutdownBlockedStdout();
 +        }, this._overflowCloseGraceMs);
++    }
++    _shutdownBlockedStdout() {
++        const stdout = this._stdout;
++        // close() drops the transport listener. Keep one until the cancelled write reports.
++        const onLateError = (error) => {
++            stdout.off('error', onLateError);
++            this.onerror?.(error);
++        };
++        stdout.on('error', onLateError);
++        const handle = stdout._handle;
++        if (handle && typeof handle.close === 'function' && handle.closing !== true) {
++            try {
++                handle.close();
++            }
++            catch (error) {
++                this.onerror?.(error instanceof Error ? error : new Error(String(error)));
++            }
++        }
++        this._failPendingSends(new Error('stdout write timed out'));
++        this.close().catch(() => { });
++        // A blocked write on the process pipe keeps a standalone server alive, and a
++        // later reader close would otherwise surface as an unhandled EPIPE.
++        if (this._stdin === process.stdin && stdout === process.stdout)
++            process.exit(0);
 +    }
 +    _closeAfterAccepted() {
 +        const finish = () => {
@@ -929,7 +981,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..54a3a41d880561a8e0032f107d365135
          // Check if we were the only data listener
          const remainingDataListeners = this._stdin.listenerCount('data');
          if (remainingDataListeners === 0) {
-@@ -67,13 +164,33 @@ export class StdioServerTransport {
+@@ -67,13 +187,33 @@ export class StdioServerTransport {
          this.onclose?.();
      }
      send(message) {

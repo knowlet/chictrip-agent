@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ReadBuffer } from "@modelcontextprotocol/sdk/shared/stdio.js";
@@ -942,6 +943,75 @@ describe("bounded stdio transport", () => {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       input.destroy();
+    }
+  });
+
+  test("exits a standalone process when stdout stays unread after overflow", async () => {
+    const childScript = `
+      import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+      const transport = new StdioServerTransport(process.stdin, process.stdout, {
+        maxBufferSize: 64,
+        overflowCloseGraceMs: 0,
+      });
+      transport.onmessage = () => transport.send({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { pad: "z".repeat(1024 * 1024) },
+      });
+      transport.onerror = () => {};
+      await transport.start();
+    `;
+    // A Node parent holds the unread pipe. Bun's spawn reports this child as
+    // exited while the write is still buffered.
+    const parentScript = `
+      import { spawn } from "node:child_process";
+      const child = spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(childScript)}], {
+        cwd: process.cwd(),
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      child.stdout.pause();
+      const stderr = [];
+      child.stderr.on("data", (chunk) => stderr.push(chunk));
+      const request = Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping"}\\n');
+      const oversized = Buffer.alloc(65, 32);
+      oversized[oversized.length - 1] = 10;
+      child.stdin.write(Buffer.concat([request, oversized]));
+      child.stdin.end();
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        console.error("child did not exit");
+        console.error(Buffer.concat(stderr).toString("utf8"));
+        process.exit(2);
+      }, 1000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        const text = Buffer.concat(stderr).toString("utf8");
+        if (code !== 0 || text.includes("Unhandled")) {
+          console.error(text);
+          process.exit(1);
+        }
+        process.exit(0);
+      });
+    `;
+    const probe = spawn("node", ["--input-type=module", "-e", parentScript], {
+      cwd: import.meta.dir + "/..",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stderr: Buffer[] = [];
+    probe.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const exitCode = await Promise.race([
+        new Promise<number | null>((resolve) => probe.on("exit", resolve)),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("child did not exit")), 2_000);
+        }),
+      ]);
+      expect(exitCode).toBe(0);
+      expect(Buffer.concat(stderr).toString("utf8")).not.toContain("Unhandled");
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      probe.kill();
     }
   });
 

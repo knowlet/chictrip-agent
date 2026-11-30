@@ -21969,9 +21969,28 @@ class StdioServerTransport {
       this._overflowGrace = undefined;
       if (this._closed)
         return;
-      this._failPendingSends(new Error("stdout write timed out"));
-      this.close().catch(() => {});
+      this._shutdownBlockedStdout();
     }, this._overflowCloseGraceMs);
+  }
+  _shutdownBlockedStdout() {
+    const stdout = this._stdout;
+    const onLateError = (error51) => {
+      stdout.off("error", onLateError);
+      this.onerror?.(error51);
+    };
+    stdout.on("error", onLateError);
+    const handle = stdout._handle;
+    if (handle && typeof handle.close === "function" && handle.closing !== true) {
+      try {
+        handle.close();
+      } catch (error51) {
+        this.onerror?.(error51 instanceof Error ? error51 : new Error(String(error51)));
+      }
+    }
+    this._failPendingSends(new Error("stdout write timed out"));
+    this.close().catch(() => {});
+    if (this._stdin === process3.stdin && stdout === process3.stdout)
+      process3.exit(0);
   }
   _closeAfterAccepted() {
     const finish = () => {
@@ -32500,4 +32519,4 @@ process.once("SIGTERM", () => {
   shutdown();
 });
 
-//# debugId=D0914EB208FFA1CE64756E2164756E21
+//# debugId=DAD7E63ABD57638964756E2164756E21
