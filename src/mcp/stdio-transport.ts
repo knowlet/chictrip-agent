@@ -5,8 +5,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 // not per read() chunk. Fragments are kept and joined once when the message is
 // read. A chunk may finish one in-limit message and begin the next. An
 // oversized line stops further reads but leaves the stdin error listener in
-// place. Every accepted request, including one still running from an earlier
-// chunk, finishes and replies before the transport closes.
+// place. Pending client responses, including an open approval form, are
+// rejected so they cannot authorize a write. Calls that do not need a client
+// response still finish and reply before the transport closes.
 // This stays above the SDK's 10 MiB default so large multilingual itineraries
 // fit, and it is a byte budget, not a process memory ceiling.
 export const STDIO_MAX_BUFFER_BYTES = 64 * 1024 * 1024;

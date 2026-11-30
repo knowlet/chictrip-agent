@@ -21908,6 +21908,7 @@ class StdioServerTransport {
       if (!overflow)
         return;
       this.onerror?.(overflow);
+      this.oninputstopped?.();
       this._closeAfterAccepted();
     };
     this._onerror = (error51) => {
@@ -21930,9 +21931,10 @@ class StdioServerTransport {
   }
   _track(task) {
     this._accepted.add(task);
-    task.finally(() => {
+    const drop = () => {
       this._accepted.delete(task);
-    });
+    };
+    task.then(drop, drop);
   }
   _closeAfterAccepted() {
     const finish = () => {
@@ -29802,6 +29804,7 @@ class Protocol {
     this._pendingDebouncedNotifications = new Set;
     this._taskProgressTokens = new Map;
     this._requestResolvers = new Map;
+    this._outboundClosed = false;
     this.setNotificationHandler(CancelledNotificationSchema, (notification) => {
       this._oncancel(notification);
     });
@@ -29972,6 +29975,11 @@ class Protocol {
       _onerror?.(error51);
       this._onerror(error51);
     };
+    const _oninputstopped = this._transport.oninputstopped;
+    this._transport.oninputstopped = () => {
+      _oninputstopped?.();
+      this._failOutboundRequests();
+    };
     const _onmessage = this._transport?.onmessage;
     this._transport.onmessage = (message, extra) => {
       _onmessage?.(message, extra);
@@ -29986,6 +29994,21 @@ class Protocol {
       }
     };
     await this._transport.start();
+  }
+  _failOutboundRequests() {
+    if (this._outboundClosed)
+      return;
+    this._outboundClosed = true;
+    const responseHandlers = this._responseHandlers;
+    this._responseHandlers = new Map;
+    this._progressHandlers.clear();
+    this._requestResolvers = new Map;
+    for (const info of this._timeoutInfo.values())
+      clearTimeout(info.timeoutId);
+    this._timeoutInfo.clear();
+    const error51 = McpError.fromError(ErrorCode.ConnectionClosed, "Connection closed");
+    for (const handler of responseHandlers.values())
+      handler(error51);
   }
   _onclose() {
     const responseHandlers = this._responseHandlers;
@@ -30286,6 +30309,10 @@ class Protocol {
       const earlyReject = (error51) => {
         reject(error51);
       };
+      if (this._outboundClosed) {
+        earlyReject(new McpError(ErrorCode.ConnectionClosed, "Connection closed"));
+        return;
+      }
       if (!this._transport) {
         earlyReject(new Error("Not connected"));
         return;
@@ -32363,4 +32390,4 @@ process.once("SIGTERM", () => {
   shutdown();
 });
 
-//# debugId=44B96144CA8F5C3B64756E2164756E21
+//# debugId=416B87C346DD6DFF64756E2164756E21

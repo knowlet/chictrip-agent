@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ReadBuffer } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod/v4";
+import type { AppContext } from "../src/app.js";
 import { TripChangeIntentSchema } from "../src/domain/schemas.js";
+import { createChicTripMcpServer } from "../src/mcp/server.js";
 import { createChicTripStdioTransport, STDIO_MAX_BUFFER_BYTES } from "../src/mcp/stdio-transport.js";
 
 async function harness() {
@@ -243,6 +246,130 @@ describe("bounded stdio transport", () => {
     const stored = (buffer as unknown as { _chunks: Buffer[] })._chunks;
     expect(stored.length).toBeLessThan(count / 1000);
     expect(stored.reduce((sum, chunk) => sum + chunk.length, 0)).toBe(count);
+  });
+
+  test("fails an open approval form on overflow without writing", async () => {
+    const previewId = randomUUID();
+    const idempotencyKey = randomUUID();
+    const intentHash = "intent-hash-123456";
+    const stats = { approveCalls: 0, applyCalls: 0 };
+    const context = {
+      store: {
+        read: async () => ({
+          schemaVersion: 1,
+          previews: {
+            [previewId]: {
+              preview: {
+                previewId,
+                intentHash,
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+                diff: [{ path: "/title", action: "update" }],
+                blockers: [],
+                warnings: [],
+                estimatedProviderWrites: 1,
+                approval: { reviewCode: "A1B2C3D4" },
+              },
+              intent: {
+                kind: "update",
+                tripId: "trip-1",
+                baseRevision: {
+                  contentHash: "content-hash",
+                  readAt: new Date().toISOString(),
+                },
+                operations: [],
+              },
+              desired: {
+                title: "Test trip",
+                startDate: "2026-10-01",
+                endDate: "2026-10-03",
+              },
+            },
+          },
+          usedApprovalNonces: {},
+          ledger: {},
+        }),
+      },
+      service: {
+        approve: async () => {
+          stats.approveCalls += 1;
+          return {
+            previewId,
+            intentHash,
+            approvedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          };
+        },
+        apply: async () => {
+          stats.applyCalls += 1;
+          return { operationId: randomUUID(), status: "applied", tripId: "trip-1" };
+        },
+      },
+    } as unknown as AppContext;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const server = createChicTripMcpServer(context, { approvalMode: "chat-form" });
+    const transport = new StdioServerTransport(input, output, { maxBufferSize: 4_096 });
+    const stdout: string[] = [];
+    output.on("data", (chunk) => stdout.push(chunk.toString("utf8")));
+    await server.connect(transport);
+    const write = (message: unknown) => {
+      input.write(`${JSON.stringify(message)}\n`);
+    };
+    const waitFor = (needle: string) => new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`missing ${needle}`)), 2_000);
+      const onData = () => {
+        if (stdout.join("").includes(needle)) {
+          clearTimeout(timeout);
+          output.off("data", onData);
+          resolve();
+        }
+      };
+      output.on("data", onData);
+      onData();
+    });
+    try {
+      write({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: { elicitation: { form: {} } },
+          clientInfo: { name: "test", version: "0" },
+        },
+      });
+      await waitFor('"id":1');
+      write({ jsonrpc: "2.0", method: "notifications/initialized" });
+      write({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "chictrip_apply_trip_change",
+          arguments: { previewId, intentHash, idempotencyKey },
+        },
+      });
+      await waitFor("elicitation/create");
+      const oversized = Buffer.alloc(4_097, 32);
+      oversized[oversized.length - 1] = 10;
+      input.write(oversized);
+      await waitFor('"id":2');
+      const reply = stdout.join("");
+      expect(reply).toContain("INTERNAL_ERROR");
+      expect(reply).toContain("The chicTrip operation failed without exposing internal diagnostics.");
+      expect(stats.approveCalls).toBe(0);
+      expect(stats.applyCalls).toBe(0);
+      write({
+        jsonrpc: "2.0",
+        id: 99,
+        result: { action: "accept", content: { confirmation: "APPLY A1B2C3D4" } },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(stats.approveCalls).toBe(0);
+      expect(stats.applyCalls).toBe(0);
+    } finally {
+      await server.close();
+    }
   });
 
   test("replies to a delayed tool call when a later write overflows", async () => {
