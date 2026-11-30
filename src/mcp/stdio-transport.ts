@@ -6,7 +6,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 // read. A chunk may finish one in-limit message and begin the next. An
 // oversized line stops further reads but leaves the stdin error listener in
 // place. Pending client responses, including an open approval form, are
-// rejected so they cannot authorize a write. Calls that do not need a client
+// rejected before any later bytes in that chunk are dispatched, so a matching
+// confirmation there cannot authorize a write. Calls that do not need a client
 // response still finish and reply before the transport closes.
 // This stays above the SDK's 10 MiB default so large multilingual itineraries
 // fit, and it is a byte budget, not a process memory ceiling.

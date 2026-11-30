@@ -4,6 +4,9 @@ index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-4416cac1e31f1574 b/.bun-tag-4416cac1e31f1574
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-52bce23fedee22f8 b/.bun-tag-52bce23fedee22f8
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-aba934b20d84e731 b/.bun-tag-aba934b20d84e731
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
@@ -91,10 +94,10 @@ index aabab78421a9b2e3981cf2ca138ea33494603a26..0ef8a88e3ee3c03353d9d56843cad2d5
      async close() {
          if (this._process) {
 diff --git a/dist/cjs/server/stdio.js b/dist/cjs/server/stdio.js
-index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..20091bfc31993ec8eb4f29d0c0a3a7fb3bed1277 100644
+index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..0e9c30b314f1095a029dabdf4b70681d2cf6e13f 100644
 --- a/dist/cjs/server/stdio.js
 +++ b/dist/cjs/server/stdio.js
-@@ -16,16 +16,29 @@ class StdioServerTransport {
+@@ -16,16 +16,30 @@ class StdioServerTransport {
          this._stdin = _stdin;
          this._stdout = _stdout;
          this._started = false;
@@ -112,22 +115,23 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..20091bfc31993ec8eb4f29d0c0a3a7fb
 -                this.onerror?.(error);
 -                this.close().catch(() => { });
 +                overflow = error;
-             }
++            }
 +            // Stop further reads. Keep the stdin error listener until close().
 +            if (overflow)
 +                this._stopReading();
++            if (overflow) {
++                this.onerror?.(overflow);
++                // Cancel open forms before any later message in this chunk is dispatched.
++                this.oninputstopped?.();
+             }
 +            for (const task of this.processReadBuffer())
 +                this._track(task);
-+            if (!overflow)
-+                return;
-+            this.onerror?.(overflow);
-+            // Responses to elicitation and other outbound requests can no longer arrive.
-+            this.oninputstopped?.();
-+            this._closeAfterAccepted();
++            if (overflow)
++                this._closeAfterAccepted();
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -43,21 +56,56 @@ class StdioServerTransport {
+@@ -43,21 +57,56 @@ class StdioServerTransport {
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
      }
@@ -531,10 +535,10 @@ index 925ad2160eebfe8bc7390a889d850ba547c494fa..6c26fa33dea26aa5bcae0db2c6659ba7
      async close() {
          if (this._process) {
 diff --git a/dist/esm/server/stdio.js b/dist/esm/server/stdio.js
-index 76e877ede5f84d172e1ced16be24845112fc152c..c03d17c76e0042183bf48445fc6c689e380bc59a 100644
+index 76e877ede5f84d172e1ced16be24845112fc152c..6ea9becbf703c343b1b2975c13bda789417ed915 100644
 --- a/dist/esm/server/stdio.js
 +++ b/dist/esm/server/stdio.js
-@@ -10,16 +10,29 @@ export class StdioServerTransport {
+@@ -10,16 +10,30 @@ export class StdioServerTransport {
          this._stdin = _stdin;
          this._stdout = _stdout;
          this._started = false;
@@ -552,22 +556,23 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..c03d17c76e0042183bf48445fc6c689e
 -                this.onerror?.(error);
 -                this.close().catch(() => { });
 +                overflow = error;
-             }
++            }
 +            // Stop further reads. Keep the stdin error listener until close().
 +            if (overflow)
 +                this._stopReading();
++            if (overflow) {
++                this.onerror?.(overflow);
++                // Cancel open forms before any later message in this chunk is dispatched.
++                this.oninputstopped?.();
+             }
 +            for (const task of this.processReadBuffer())
 +                this._track(task);
-+            if (!overflow)
-+                return;
-+            this.onerror?.(overflow);
-+            // Responses to elicitation and other outbound requests can no longer arrive.
-+            this.oninputstopped?.();
-+            this._closeAfterAccepted();
++            if (overflow)
++                this._closeAfterAccepted();
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -37,21 +50,56 @@ export class StdioServerTransport {
+@@ -37,21 +51,56 @@ export class StdioServerTransport {
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
      }

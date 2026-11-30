@@ -21903,13 +21903,14 @@ class StdioServerTransport {
       }
       if (overflow)
         this._stopReading();
+      if (overflow) {
+        this.onerror?.(overflow);
+        this.oninputstopped?.();
+      }
       for (const task of this.processReadBuffer())
         this._track(task);
-      if (!overflow)
-        return;
-      this.onerror?.(overflow);
-      this.oninputstopped?.();
-      this._closeAfterAccepted();
+      if (overflow)
+        this._closeAfterAccepted();
     };
     this._onerror = (error51) => {
       this.onerror?.(error51);
@@ -32389,4 +32390,4 @@ process.once("SIGTERM", () => {
   shutdown();
 });
 
-//# debugId=CAE6C23730D3063B64756E2164756E21
+//# debugId=96D14A4BDB2E58D864756E2164756E21
