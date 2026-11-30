@@ -21894,6 +21894,14 @@ class StdioServerTransport {
     this._started = false;
     this._closed = false;
     this._accepted = new Set;
+    this._pendingSends = new Set;
+    this._onStdoutError = (error51) => {
+      this.onerror?.(error51);
+      this._failPendingSends(error51);
+    };
+    this._onStdoutClose = () => {
+      this._failPendingSends(new Error("stdout closed"));
+    };
     this._ondata = (chunk) => {
       let overflow;
       try {
@@ -21924,6 +21932,8 @@ class StdioServerTransport {
     this._started = true;
     this._stdin.on("data", this._ondata);
     this._stdin.on("error", this._onerror);
+    this._stdout.on("error", this._onStdoutError);
+    this._stdout.on("close", this._onStdoutClose);
   }
   _stopReading() {
     this._stdin.off("data", this._ondata);
@@ -21936,6 +21946,11 @@ class StdioServerTransport {
       this._accepted.delete(task);
     };
     task.then(drop, drop);
+  }
+  _failPendingSends(error51) {
+    const pending = [...this._pendingSends];
+    for (const fail of pending)
+      fail(error51);
   }
   _closeAfterAccepted() {
     const finish = () => {
@@ -21976,6 +21991,9 @@ class StdioServerTransport {
     this._closed = true;
     this._stdin.off("data", this._ondata);
     this._stdin.off("error", this._onerror);
+    this._stdout.off("error", this._onStdoutError);
+    this._stdout.off("close", this._onStdoutClose);
+    this._failPendingSends(new Error("stdout closed"));
     const remainingDataListeners = this._stdin.listenerCount("data");
     if (remainingDataListeners === 0) {
       this._stdin.pause();
@@ -21985,29 +22003,30 @@ class StdioServerTransport {
   }
   send(message) {
     return new Promise((resolve, reject) => {
+      if (this._closed || this._stdout.destroyed || !this._stdout.writable) {
+        reject(new Error("stdout closed"));
+        return;
+      }
       const json2 = serializeMessage(message);
       let settled = false;
-      const onDrain = () => finish(resolve);
-      const onClose = () => finish(() => reject(new Error("stdout closed")));
-      const onError = (error51) => finish(() => reject(error51));
-      const finish = (settle) => {
+      const finish = (error51) => {
         if (settled)
           return;
         settled = true;
-        this._stdout.off("drain", onDrain);
-        this._stdout.off("close", onClose);
-        this._stdout.off("error", onError);
-        settle();
-      };
-      this._stdout.on("close", onClose);
-      this._stdout.on("error", onError);
-      try {
-        if (this._stdout.write(json2))
-          finish(resolve);
+        this._pendingSends.delete(fail);
+        if (error51)
+          reject(error51);
         else
-          this._stdout.once("drain", onDrain);
+          resolve();
+      };
+      const fail = (error51) => finish(error51);
+      this._pendingSends.add(fail);
+      try {
+        this._stdout.write(json2, (error51) => {
+          finish(error51 ?? undefined);
+        });
       } catch (error51) {
-        finish(() => reject(error51));
+        finish(error51);
       }
     });
   }
@@ -32457,4 +32476,4 @@ process.once("SIGTERM", () => {
   shutdown();
 });
 
-//# debugId=744474C17B5F80E264756E2164756E21
+//# debugId=F5F8979DEC58E48F64756E2164756E21

@@ -13,6 +13,9 @@ index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-ae77b6d69797b1bb b/.bun-tag-ae77b6d69797b1bb
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-c886660ccaea2936 b/.bun-tag-c886660ccaea2936
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/node_modules/@modelcontextprotocol/sdk/.bun-tag-ec67abcfbdd43270 b/.bun-tag-ec67abcfbdd43270
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
@@ -100,16 +103,25 @@ index aabab78421a9b2e3981cf2ca138ea33494603a26..0ef8a88e3ee3c03353d9d56843cad2d5
      async close() {
          if (this._process) {
 diff --git a/dist/cjs/server/stdio.js b/dist/cjs/server/stdio.js
-index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..cd91fc002ea6e923386e0d9628e2b78e6592f963 100644
+index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..553a16caaf52e4fdb55cdc8376d1170b0b057464 100644
 --- a/dist/cjs/server/stdio.js
 +++ b/dist/cjs/server/stdio.js
-@@ -16,16 +16,30 @@ class StdioServerTransport {
+@@ -16,16 +16,39 @@ class StdioServerTransport {
          this._stdin = _stdin;
          this._stdout = _stdout;
          this._started = false;
 +        this._closed = false;
 +        // Requests accepted on earlier chunks stay here until they settle.
 +        this._accepted = new Set();
++        // Reject functions for sends whose write callback has not run.
++        this._pendingSends = new Set();
++        this._onStdoutError = (error) => {
++            this.onerror?.(error);
++            this._failPendingSends(error);
++        };
++        this._onStdoutClose = () => {
++            this._failPendingSends(new Error('stdout closed'));
++        };
          // Arrow functions to bind `this` properly, while maintaining function identity.
          this._ondata = (chunk) => {
 +            let overflow;
@@ -137,10 +149,14 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..cd91fc002ea6e923386e0d9628e2b78e
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -43,21 +57,56 @@ class StdioServerTransport {
+@@ -42,25 +65,71 @@ class StdioServerTransport {
+         this._started = true;
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
-     }
++        // Stay attached until close(). A write callback can run before the error event.
++        this._stdout.on('error', this._onStdoutError);
++        this._stdout.on('close', this._onStdoutClose);
++    }
 +    _stopReading() {
 +        this._stdin.off('data', this._ondata);
 +        if (this._stdin.listenerCount('data') === 0)
@@ -152,6 +168,11 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..cd91fc002ea6e923386e0d9628e2b78e
 +            this._accepted.delete(task);
 +        };
 +        task.then(drop, drop);
++    }
++    _failPendingSends(error) {
++        const pending = [...this._pendingSends];
++        for (const fail of pending)
++            fail(error);
 +    }
 +    _closeAfterAccepted() {
 +        const finish = () => {
@@ -168,7 +189,7 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..cd91fc002ea6e923386e0d9628e2b78e
 +            else
 +                this._closeAfterAccepted();
 +        });
-+    }
+     }
      processReadBuffer() {
 +        const accepted = [];
          while (true) {
@@ -195,40 +216,48 @@ index 58946c6f35dffcf1ed9f07cfb9ff5fa11b066483..cd91fc002ea6e923386e0d9628e2b78e
          // Remove our event listeners first
          this._stdin.off('data', this._ondata);
          this._stdin.off('error', this._onerror);
-@@ -73,13 +122,31 @@ class StdioServerTransport {
++        this._stdout.off('error', this._onStdoutError);
++        this._stdout.off('close', this._onStdoutClose);
++        this._failPendingSends(new Error('stdout closed'));
+         // Check if we were the only data listener
+         const remainingDataListeners = this._stdin.listenerCount('data');
+         if (remainingDataListeners === 0) {
+@@ -73,13 +142,33 @@ class StdioServerTransport {
          this.onclose?.();
      }
      send(message) {
 -        return new Promise(resolve => {
 +        return new Promise((resolve, reject) => {
++            if (this._closed || this._stdout.destroyed || !this._stdout.writable) {
++                reject(new Error('stdout closed'));
++                return;
++            }
              const json = (0, stdio_js_1.serializeMessage)(message);
 -            if (this._stdout.write(json)) {
 -                resolve();
 +            let settled = false;
-+            const onDrain = () => finish(resolve);
-+            const onClose = () => finish(() => reject(new Error('stdout closed')));
-+            const onError = (error) => finish(() => reject(error));
-+            const finish = (settle) => {
++            const finish = (error) => {
 +                if (settled)
 +                    return;
 +                settled = true;
-+                this._stdout.off('drain', onDrain);
-+                this._stdout.off('close', onClose);
-+                this._stdout.off('error', onError);
-+                settle();
-+            };
-+            this._stdout.on('close', onClose);
-+            this._stdout.on('error', onError);
-+            try {
-+                if (this._stdout.write(json))
-+                    finish(resolve);
++                this._pendingSends.delete(fail);
++                if (error)
++                    reject(error);
 +                else
-+                    this._stdout.once('drain', onDrain);
++                    resolve();
++            };
++            const fail = (error) => finish(error);
++            this._pendingSends.add(fail);
++            try {
++                // The boolean return is only backpressure. The callback is the result.
++                this._stdout.write(json, (error) => {
++                    finish(error ?? undefined);
++                });
              }
 -            else {
 -                this._stdout.once('drain', resolve);
 +            catch (error) {
-+                finish(() => reject(error));
++                finish(error);
              }
          });
      }
@@ -642,16 +671,25 @@ index 925ad2160eebfe8bc7390a889d850ba547c494fa..6c26fa33dea26aa5bcae0db2c6659ba7
      async close() {
          if (this._process) {
 diff --git a/dist/esm/server/stdio.js b/dist/esm/server/stdio.js
-index 76e877ede5f84d172e1ced16be24845112fc152c..cc33636b17b2b3acd21776c1cb05efbcd85b15bf 100644
+index 76e877ede5f84d172e1ced16be24845112fc152c..366ca5554612a64cfdfe7cc2e845716722fc8a64 100644
 --- a/dist/esm/server/stdio.js
 +++ b/dist/esm/server/stdio.js
-@@ -10,16 +10,30 @@ export class StdioServerTransport {
+@@ -10,16 +10,39 @@ export class StdioServerTransport {
          this._stdin = _stdin;
          this._stdout = _stdout;
          this._started = false;
 +        this._closed = false;
 +        // Requests accepted on earlier chunks stay here until they settle.
 +        this._accepted = new Set();
++        // Reject functions for sends whose write callback has not run.
++        this._pendingSends = new Set();
++        this._onStdoutError = (error) => {
++            this.onerror?.(error);
++            this._failPendingSends(error);
++        };
++        this._onStdoutClose = () => {
++            this._failPendingSends(new Error('stdout closed'));
++        };
          // Arrow functions to bind `this` properly, while maintaining function identity.
          this._ondata = (chunk) => {
 +            let overflow;
@@ -679,10 +717,14 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..cc33636b17b2b3acd21776c1cb05efbc
          };
          this._onerror = (error) => {
              this.onerror?.(error);
-@@ -37,21 +51,56 @@ export class StdioServerTransport {
+@@ -36,25 +59,71 @@ export class StdioServerTransport {
+         this._started = true;
          this._stdin.on('data', this._ondata);
          this._stdin.on('error', this._onerror);
-     }
++        // Stay attached until close(). A write callback can run before the error event.
++        this._stdout.on('error', this._onStdoutError);
++        this._stdout.on('close', this._onStdoutClose);
++    }
 +    _stopReading() {
 +        this._stdin.off('data', this._ondata);
 +        if (this._stdin.listenerCount('data') === 0)
@@ -694,6 +736,11 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..cc33636b17b2b3acd21776c1cb05efbc
 +            this._accepted.delete(task);
 +        };
 +        task.then(drop, drop);
++    }
++    _failPendingSends(error) {
++        const pending = [...this._pendingSends];
++        for (const fail of pending)
++            fail(error);
 +    }
 +    _closeAfterAccepted() {
 +        const finish = () => {
@@ -710,7 +757,7 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..cc33636b17b2b3acd21776c1cb05efbc
 +            else
 +                this._closeAfterAccepted();
 +        });
-+    }
+     }
      processReadBuffer() {
 +        const accepted = [];
          while (true) {
@@ -737,40 +784,48 @@ index 76e877ede5f84d172e1ced16be24845112fc152c..cc33636b17b2b3acd21776c1cb05efbc
          // Remove our event listeners first
          this._stdin.off('data', this._ondata);
          this._stdin.off('error', this._onerror);
-@@ -67,13 +116,31 @@ export class StdioServerTransport {
++        this._stdout.off('error', this._onStdoutError);
++        this._stdout.off('close', this._onStdoutClose);
++        this._failPendingSends(new Error('stdout closed'));
+         // Check if we were the only data listener
+         const remainingDataListeners = this._stdin.listenerCount('data');
+         if (remainingDataListeners === 0) {
+@@ -67,13 +136,33 @@ export class StdioServerTransport {
          this.onclose?.();
      }
      send(message) {
 -        return new Promise(resolve => {
 +        return new Promise((resolve, reject) => {
++            if (this._closed || this._stdout.destroyed || !this._stdout.writable) {
++                reject(new Error('stdout closed'));
++                return;
++            }
              const json = serializeMessage(message);
 -            if (this._stdout.write(json)) {
 -                resolve();
 +            let settled = false;
-+            const onDrain = () => finish(resolve);
-+            const onClose = () => finish(() => reject(new Error('stdout closed')));
-+            const onError = (error) => finish(() => reject(error));
-+            const finish = (settle) => {
++            const finish = (error) => {
 +                if (settled)
 +                    return;
 +                settled = true;
-+                this._stdout.off('drain', onDrain);
-+                this._stdout.off('close', onClose);
-+                this._stdout.off('error', onError);
-+                settle();
-+            };
-+            this._stdout.on('close', onClose);
-+            this._stdout.on('error', onError);
-+            try {
-+                if (this._stdout.write(json))
-+                    finish(resolve);
++                this._pendingSends.delete(fail);
++                if (error)
++                    reject(error);
 +                else
-+                    this._stdout.once('drain', onDrain);
++                    resolve();
++            };
++            const fail = (error) => finish(error);
++            this._pendingSends.add(fail);
++            try {
++                // The boolean return is only backpressure. The callback is the result.
++                this._stdout.write(json, (error) => {
++                    finish(error ?? undefined);
++                });
              }
 -            else {
 -                this._stdout.once('drain', resolve);
 +            catch (error) {
-+                finish(() => reject(error));
++                finish(error);
              }
          });
      }

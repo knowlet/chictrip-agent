@@ -779,6 +779,117 @@ describe("bounded stdio transport", () => {
     }
   });
 
+  test("rejects a reply sent after stdout has closed", async () => {
+    const input = new PassThrough();
+    const output = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    let writesAfterClose = 0;
+    const originalWrite = output.write;
+    output.write = function write(this: Writable, ...args: Parameters<Writable["write"]>) {
+      if (output.destroyed || !output.writable) writesAfterClose += 1;
+      return originalWrite.apply(this, args);
+    } as Writable["write"];
+    const transport = new StdioServerTransport(input, output, { maxBufferSize: 64 });
+    let closed = false;
+    let notifyClosed = () => {};
+    const closedPromise = new Promise<void>((resolve) => {
+      notifyClosed = resolve;
+    });
+    transport.onclose = () => {
+      closed = true;
+      notifyClosed();
+    };
+    transport.onerror = () => {};
+    transport.onmessage = () => transport.send({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { ok: true },
+    });
+    await transport.start();
+    output.on("error", () => {});
+    output.destroy();
+    expect(output.writable).toBe(false);
+    const request = Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+    const oversized = Buffer.alloc(65, 32);
+    oversized[oversized.length - 1] = 10;
+    input.write(Buffer.concat([request, oversized]));
+    expect(writesAfterClose).toBe(0);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        closedPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("transport did not close")), 1_000);
+        }),
+      ]);
+      expect(closed).toBe(true);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      input.destroy();
+    }
+  });
+
+  test("handles a stdout error after a small write returns true", async () => {
+    const input = new PassThrough();
+    let failWrite: ((error: Error) => void) | undefined;
+    const output = new Writable({
+      highWaterMark: 1024,
+      write(_chunk, _encoding, callback) {
+        failWrite = (error) => callback(error);
+      },
+    });
+    const originalWrite = output.write;
+    let writeReturned = false;
+    output.write = function write(this: Writable, ...args: Parameters<Writable["write"]>) {
+      writeReturned = originalWrite.apply(this, args);
+      return writeReturned;
+    } as Writable["write"];
+    const transport = new StdioServerTransport(input, output);
+    const errors: Error[] = [];
+    let notifyError = () => {};
+    const errorPromise = new Promise<void>((resolve) => {
+      notifyError = resolve;
+    });
+    transport.onerror = (error) => {
+      errors.push(error);
+      notifyError();
+    };
+    await transport.start();
+    const sent = transport.send({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+    expect(writeReturned).toBe(true);
+    expect(output.listenerCount("error")).toBeGreaterThan(0);
+    if (failWrite === undefined) throw new Error("stdout write was not called");
+    failWrite(Object.assign(new Error("epipe"), { code: "EPIPE" }));
+    let rejection: unknown;
+    try {
+      await sent;
+    } catch (error) {
+      rejection = error;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        errorPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("stdout error was not handled")), 1_000);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    expect(rejection).toBeInstanceOf(Error);
+    expect(rejection instanceof Error ? rejection.message : "").toContain("epipe");
+    expect(errors.some((error) => error.message.includes("epipe"))).toBe(true);
+    expect(output.listenerCount("error")).toBeGreaterThan(0);
+    await transport.close();
+    expect(output.listenerCount("error")).toBe(0);
+    input.destroy();
+  });
+
   test("continues parsing consecutive small messages", async () => {
     const h = await harness();
     try {
